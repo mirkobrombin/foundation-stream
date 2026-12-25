@@ -2,6 +2,7 @@ package stream
 
 import octets
 import std.bytes
+import std.concurrent
 import std.net
 
 // What came from the network while a task did something else.
@@ -21,8 +22,21 @@ struct Live {
     Stream own Stream
     // Gives what comes from the network, in order.
     Arrivals Receiver<Arrival>
-    // Holds the task that listens. It ends when this is dropped.
-    Listening Task<void>
+    // Holds the task that listens.
+    Listening own Listening
+}
+
+// A task that listens to the network. Dropping it ends the connection.
+@concurrent.Transferable()
+struct Listening {
+    controller own net.TcpController
+    work Task<void>
+
+    // A read that has just begun may not notice that its task shall end, but
+    // it notices the end of the connection.
+    fn drop(&self) void {
+        discard self.controller.Abort()
+    }
 }
 
 methods Stream {
@@ -34,7 +48,14 @@ methods Stream {
             return .Err(.Closed)
         }
         const Channel { sender receiver } = channel<Arrival>(16)
-        const listening = spawn listen($held, $sender)
+        const before = replace mine.controller with .None
+        const controller = before else {
+            return .Err(.Closed)
+        }
+        const listening = own Listening {
+            controller = controller
+            work = spawn listen($held, $sender)
+        }
         .Ok(Live { Stream = mine Arrivals = receiver Listening = listening })
     }
 

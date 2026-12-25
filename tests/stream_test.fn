@@ -318,3 +318,77 @@ test "errors are copied" {
         expect(Reason(CopyError(one)) == Reason(one))
     }
 }
+
+// Greets one client after the other, and waits until each has gone.
+task greet($listener own net.TcpListener, count u64) u64 {
+    var open = listener
+    var left = count
+    while left > 0 {
+        const accepting = spawn net.Accept($open)
+        const outcome = $accepting.wait()
+        const net.AcceptOutcome { Listener Value } = outcome
+        open = Listener
+        const found = Value else {
+            return left
+        }
+        const over = Over($found, time.Seconds(5)) else {
+            return left
+        }
+        const writing = over.Write(octets.FromText("hello"))
+        const written = $writing.wait()
+        const line = written else {
+            return left
+        }
+        const reading = line.More()
+        const read = $reading.wait()
+        // It fails, for the client says nothing and goes.
+        discard read
+        left -= 1
+    }
+    0
+}
+
+// Hears the greeting while it listens, and goes at once.
+task hearOnce(port u64) bool {
+    const dialing = Dial(To("127.0.0.1", port))
+    const dialed = $dialing.wait()
+    const line = dialed else {
+        return false
+    }
+    const started = line.Listen()
+    const live = started else {
+        return false
+    }
+    const Live { Stream Arrivals Listening } = live
+    const received = Arrivals.receive()
+    const arrival = received else {
+        return false
+    }
+    discard Listening
+    discard Stream
+    match arrival {
+        Data(value): value.Len() == 5
+        End(reason): false
+    }
+}
+
+test "a task that listens ends at once" {
+    const opened = net.Listen("127.0.0.1", 0)
+    const listener = opened else {
+        panic("cannot listen")
+    }
+    const port = listener.Port
+    const count u64 = 100
+    const greeting = spawn greet($listener, count)
+    const from = time.MonotonicNow().Nanoseconds()
+    var at u64 = 0
+    while at < count {
+        const hearing = spawn hearOnce(port)
+        const isHeard = $hearing.wait()
+        expect(isHeard)
+        at += 1
+    }
+    expect($greeting.wait() == 0)
+    const spent = time.MonotonicNow().Nanoseconds() - from
+    expect(spent < 4000000000)
+}

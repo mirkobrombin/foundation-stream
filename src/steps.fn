@@ -135,7 +135,15 @@ task more($from own Stream) Result<own Stream, Error> {
 
 // Reads what the network has. With TLS that may be nothing to read.
 task readOnce($from own Stream) Result<own Stream, Error> {
-    const Stream { Held From Timeout reader writer session } = from
+    const Stream {
+        Held
+        From
+        Timeout
+        reader
+        writer
+        controller
+        session
+    } = from
     const deadline = deadlineOf(Timeout) else reason {
         return .Err(reason)
     }
@@ -158,6 +166,7 @@ task readOnce($from own Stream) Result<own Stream, Error> {
         Timeout = Timeout
         reader = .Some(Reader)
         writer = writer
+        controller = controller
         session = session
     }
     const entering = spawn enter($next, $octets.FromBytes(some))
@@ -252,7 +261,15 @@ task writeRaw(
     $from own Stream,
     $data octets.Octets
 ) Result<own Stream, Error> {
-    const Stream { Held From Timeout reader writer session } = from
+    const Stream {
+        Held
+        From
+        Timeout
+        reader
+        writer
+        controller
+        session
+    } = from
     const deadline = deadlineOf(Timeout) else reason {
         return .Err(reason)
     }
@@ -268,6 +285,7 @@ task writeRaw(
             Timeout = Timeout
             reader = reader
             writer = Writer
+            controller = controller
             session = session
         })
     }

@@ -115,6 +115,8 @@ struct Stream {
     // Is missing while a task listens all the time.
     reader Option<own net.TcpReader>
     writer own net.TcpWriter
+    // Goes to the task that listens, if there is one.
+    controller Option<own net.TcpController>
     session Option<own tls.Session>
 }
 
@@ -152,16 +154,17 @@ fn Over(
     $connection own net.TcpConnection,
     patience time.Duration
 ) Result<own Stream, Error> {
-    const split = connection.Split() else reason {
+    const split = connection.SplitControlled() else reason {
         return .Err(errorOf(reason))
     }
-    const net.StreamPair { Reader Writer } = split
+    const net.ControlledStream { Reader Writer Controller } = split
     .Ok(own Stream {
         Held = octets.New()
         From = 0
         Timeout = patience
         reader = .Some(Reader)
         writer = Writer
+        controller = .Some(Controller)
         session = .None
     })
 }
