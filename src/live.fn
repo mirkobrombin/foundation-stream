@@ -1,0 +1,104 @@
+package stream
+
+import octets
+import std.bytes
+import std.net
+
+// What came from the network while a task did something else.
+enum Arrival {
+    // Holds bytes for `Enter`.
+    Data(value octets.Octets)
+    // Tells why nothing more comes.
+    End(reason Error)
+}
+
+// A stream that listens all the time. A task can wait in one `select` for
+// `Arrivals` and for its own work, which it needs when the other side speaks
+// without being asked.
+struct Live {
+    // Holds the stream for writing. `More` and what builds on it fail, for
+    // bytes come only through `Arrivals`.
+    Stream own Stream
+    // Gives what comes from the network, in order.
+    Arrivals Receiver<Arrival>
+    // Holds the task that listens. It ends when this is dropped.
+    Listening Task<void>
+}
+
+methods Stream {
+    // Starts to listen all the time.
+    fn Listen($self) Result<Live, Error> {
+        var mine = self
+        const reader = replace mine.reader with .None
+        const held = reader else {
+            return .Err(.Closed)
+        }
+        const Channel { sender receiver } = channel<Arrival>(16)
+        const listening = spawn listen($held, $sender)
+        .Ok(Live { Stream = mine Arrivals = receiver Listening = listening })
+    }
+
+    // Takes what came through `Arrivals`. With TLS there may be nothing to
+    // read afterwards, for some bytes are only for the session.
+    fn Enter($self, $arrival Arrival) Task<Result<own Stream, Error>> {
+        const mine = self
+        spawn enterArrival($mine, $arrival)
+    }
+}
+
+task enterArrival(
+    $from own Stream,
+    $arrival Arrival
+) Result<own Stream, Error> {
+    match arrival {
+        End(reason): {
+            return .Err(reason)
+        }
+        Data(value): {
+            const entering = spawn enter($from, $value)
+            const entered = $entering.wait()
+            return entered
+        }
+    }
+}
+
+task listen(
+    $reader own net.TcpReader,
+    $sender Sender<Arrival>
+) void {
+    var current = reader
+    while true {
+        const reading = spawn net.ReadSomeBytes($current, 65536)
+        const outcome = $reading.wait()
+        const net.ReadSomeBytesOutcome { Reader Value } = outcome
+        const arrival = arrivalOf($Value)
+        const isEnd = endsWith(arrival)
+        const sent = sender.send(arrival)
+        sent else {
+            return
+        }
+        if isEnd {
+            return
+        }
+        current = Reader
+    }
+}
+
+fn endsWith(arrival Arrival) bool {
+    match arrival {
+        End(reason): true
+        Data(value): false
+    }
+}
+
+fn arrivalOf($value Result<Option<own bytes.Bytes>, net.Error>) Arrival {
+    match value {
+        Err(reason): .End(reason = errorOf(reason))
+        Ok(found): {
+            const some = found else {
+                return .End(reason = .Closed)
+            }
+            .Data(value = octets.FromBytes(some))
+        }
+    }
+}

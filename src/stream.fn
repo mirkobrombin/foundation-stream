@@ -1,0 +1,152 @@
+package stream
+
+import octets
+import std.concurrent
+import std.net
+import std.text
+import std.time
+import tls
+
+// Tells why something with a stream did not work. The stream is closed then.
+enum Error {
+    // The host or the port cannot be right.
+    InvalidAddress
+    // The name of the host is not known.
+    ResolveFailed
+    // Nobody listens there.
+    Refused
+    // The other side has ended the connection.
+    Closed
+    // The task was cancelled.
+    Cancelled
+    // It took longer than the stream allows.
+    Timeout
+    // The other side sent more than is allowed.
+    TooLarge
+    // The network failed in another way.
+    Io
+    // TLS failed, for the reason given.
+    Secure(reason String)
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        InvalidAddress: "the address is not valid"
+        ResolveFailed: "the host is not known"
+        Refused: "the connection was refused"
+        Closed: "the connection has ended"
+        Cancelled: "the work was cancelled"
+        Timeout: "it took too long"
+        TooLarge: "the other side sent too much"
+        Io: "the network failed"
+        Secure(reason): text.Copy(reason)
+    }
+}
+
+fn errorOf(error net.Error) Error {
+    match error {
+        InvalidAddress: .InvalidAddress
+        ResolveFailed: .ResolveFailed
+        Refused: .Refused
+        Closed: .Closed
+        Cancelled: .Cancelled
+        Timeout: .Timeout
+        _: .Io
+    }
+}
+
+// Where to connect to.
+@concurrent.Transferable()
+struct Target {
+    // Holds a name or an address.
+    Host String
+    // Holds the port.
+    Port u64
+    // Holds how long connecting, and each later step, may take.
+    Timeout time.Duration
+    // Holds the settings of TLS when it starts right away.
+    Secure Option<tls.Config>
+}
+
+// Returns a target without TLS, with half a minute for each step.
+fn To(host String, port u64) Target {
+    Target {
+        Host = text.Copy(host)
+        Port = port
+        Timeout = time.Seconds(30)
+        Secure = .None
+    }
+}
+
+// Returns a target with TLS and the usual checks.
+fn SecureTo(host String, port u64) Target {
+    var out = To(host, port)
+    out.Secure = .Some(tls.To(host))
+    out
+}
+
+// One side of a connection, with or without TLS. Every step takes the stream
+// and gives it back when it worked.
+@concurrent.Transferable()
+struct Stream {
+    // Holds what the other side sent, from `From` on. What stands before was
+    // read already.
+    Held octets.Octets
+    // Tells where the unread bytes start.
+    From usize
+    // Holds how long each step may take.
+    Timeout time.Duration
+    // Is missing while a task listens all the time.
+    reader Option<own net.TcpReader>
+    writer own net.TcpWriter
+    session Option<own tls.Session>
+}
+
+// Connects, and starts TLS when the target asks for it.
+fn Dial($target Target) Task<Result<own Stream, Error>> {
+    spawn dial($target)
+}
+
+task dial($target Target) Result<own Stream, Error> {
+    const Target { Host Port Timeout Secure } = target
+    const deadline = net.DeadlineAfter(Timeout) else {
+        return .Err(.InvalidAddress)
+    }
+    const connecting = spawn net.ConnectUntil($Host, Port, deadline)
+    const connected = $connecting.wait()
+    const connection = connected else reason {
+        return .Err(errorOf(reason))
+    }
+    const plain = Over($connection, Timeout) else reason {
+        return .Err(reason)
+    }
+    match Secure {
+        None: .Ok(plain)
+        Some(config): {
+            const securing = spawn secureTo($plain, $config)
+            const secured = $securing.wait()
+            secured
+        }
+    }
+}
+
+// Makes a stream of a connection that is there already, such as one that a
+// server has accepted.
+fn Over(
+    $connection own net.TcpConnection,
+    patience time.Duration
+) Result<own Stream, Error> {
+    const split = connection.Split() else reason {
+        return .Err(errorOf(reason))
+    }
+    const net.StreamPair { Reader Writer } = split
+    .Ok(own Stream {
+        Held = octets.New()
+        From = 0
+        Timeout = patience
+        reader = .Some(Reader)
+        writer = Writer
+        session = .None
+    })
+}

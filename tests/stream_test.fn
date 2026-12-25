@@ -1,0 +1,297 @@
+package stream
+
+import octets
+import std.fs
+import std.net
+import std.time
+import tls
+
+fn fileOf(name String) String {
+    const out = fs.ReadTextSync("testdata/" + name, 65536) else {
+        panic("cannot read a file")
+    }
+    out
+}
+
+struct place {
+    listener own net.TcpListener
+    port u64
+}
+
+fn listenHere() place {
+    const listener = net.Listen("127.0.0.1", 0) else {
+        panic("cannot listen")
+    }
+    const port = listener.Port
+    place { listener = listener port = port }
+}
+
+fn target(port u64) Target {
+    var out = To("127.0.0.1", port)
+    out.Timeout = time.Seconds(5)
+    out
+}
+
+task accepted($listener own net.TcpListener) Result<own Stream, Error> {
+    const accepting = spawn net.Accept($listener)
+    const outcome = $accepting.wait()
+    const net.AcceptOutcome { Listener Value } = outcome
+    discard Listener
+    const connection = Value else reason {
+        return .Err(errorOf(reason))
+    }
+    Over($connection, time.Seconds(5))
+}
+
+// Returns each line with a word before it, until the other side goes.
+task echo($listener own net.TcpListener, isSecure bool) void {
+    const accepting = spawn accepted($listener)
+    const outcome = $accepting.wait()
+    const start = outcome else {
+        return
+    }
+    var current = start
+    if isSecure {
+        const config = tls.As(fileOf("server.pem"), fileOf("server.key"))
+        const securing = spawn secureAs($current, $config)
+        const secured = $securing.wait()
+        const next = secured else {
+            return
+        }
+        current = next
+    }
+    while true {
+        const reading = spawn line($current, 100000)
+        const result = $reading.wait()
+        const found = result else {
+            return
+        }
+        const Line { Stream Data } = found
+        var answer = octets.FromText("got ")
+        answer.Add(Data)
+        answer.Push(10)
+        const writing = spawn write($Stream, $answer)
+        const written = $writing.wait()
+        const next = written else {
+            return
+        }
+        current = next
+    }
+}
+
+fn must($result Result<own Stream, Error>) own Stream {
+    const out = result else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+fn talk($start own Stream) void {
+    var current = start
+    var round = 0
+    while round < 3 {
+        const words = octets.FromText("hello\r\nworld\n")
+        const sending = current.Write($words)
+        const sent = must($sending.wait())
+        const reading = sent.Line(100)
+        const first = $reading.wait() else reason {
+            panic(Reason(reason))
+        }
+        const Line { Stream as middle Data as one } = first
+        expect(one.Equal(octets.FromText("got hello")))
+        const waiting = middle.Need(9)
+        var full = must($waiting.wait())
+        expect(full.Take(4).Equal(octets.FromText("got ")))
+        expect(full.At(0) == 119)
+        const ending = full.Line(5)
+        const last = $ending.wait() else reason {
+            panic(Reason(reason))
+        }
+        const Line { Stream as rest Data as two } = last
+        expect(two.Equal(octets.FromText("world")))
+        current = rest
+        round += 1
+    }
+    const closing = current.Close()
+    $closing.wait()
+}
+
+test "lines go there and back" {
+    const place { listener port } = listenHere()
+    const serving = spawn echo($listener, false)
+    const dialing = Dial(target(port))
+    const start = must($dialing.wait())
+    expect(!start.IsSecure() && start.Protocol() == "")
+    talk($start)
+    $serving.wait()
+}
+
+fn trusting(name String) tls.Config {
+    var out = tls.To(name)
+    out.Roots = fileOf("root.pem")
+    out
+}
+
+test "TLS starts right away or later" {
+    const place { listener port } = listenHere()
+    const serving = spawn echo($listener, true)
+    var safe = target(port)
+    safe.Secure = .Some(trusting("db.example"))
+    const dialing = Dial($safe)
+    const start = must($dialing.wait())
+    expect(start.IsSecure() && start.PeerCertificate().Len() > 300)
+    talk($start)
+    $serving.wait()
+    const place { listener as second port as other } = listenHere()
+    const again = spawn echo($second, true)
+    const plain = Dial(target(other))
+    const bare = must($plain.wait())
+    const securing = bare.SecureTo(trusting("a.db.example"))
+    talk(must($securing.wait()))
+    $again.wait()
+}
+
+test "a wrong certificate ends the connection" {
+    const place { listener port } = listenHere()
+    const serving = spawn echo($listener, true)
+    var safe = target(port)
+    safe.Secure = .Some(trusting("other.example"))
+    const dialing = Dial($safe)
+    match $dialing.wait() {
+        Ok(found): panic("the certificate was taken")
+        Err(reason): expect(Reason(reason) == "hostname mismatch")
+    }
+    $serving.wait()
+}
+
+test "large data goes through" {
+    const place { listener port } = listenHere()
+    const serving = spawn echo($listener, true)
+    var safe = target(port)
+    safe.Secure = .Some(trusting("db.example"))
+    const dialing = Dial($safe)
+    const start = must($dialing.wait())
+    var data = octets.New()
+    data.Resize(90000, 65)
+    data.Push(10)
+    const sending = start.Write($data)
+    const sent = must($sending.wait())
+    const reading = sent.Line(100000)
+    const found = $reading.wait() else reason {
+        panic(Reason(reason))
+    }
+    const Line { Stream Data } = found
+    expect(Data.Len() == 90004)
+    const closing = Stream.Close()
+    $closing.wait()
+    $serving.wait()
+}
+
+test "silence and long lines are refused" {
+    const place { listener port } = listenHere()
+    const serving = spawn echo($listener, false)
+    var quick = target(port)
+    quick.Timeout = time.Milliseconds(100)
+    const dialing = Dial($quick)
+    const start = must($dialing.wait())
+    const words = octets.FromText("a long line\nb")
+    const sending = start.Write($words)
+    const sent = must($sending.wait())
+    const reading = sent.Line(5)
+    match $reading.wait() {
+        Ok(found): panic("the line was taken")
+        Err(reason): expect(Reason(reason) == "the other side sent too much")
+    }
+    $serving.wait()
+    const place { listener as second port as other } = listenHere()
+    const accepting = spawn accepted($second)
+    var next = target(other)
+    next.Timeout = time.Milliseconds(100)
+    const calling = Dial($next)
+    const silent = must($calling.wait())
+    const peer = must($accepting.wait())
+    const waiting = silent.More()
+    match $waiting.wait() {
+        Ok(found): panic("there was something to read")
+        Err(reason): expect(Reason(reason) == "it took too long")
+    }
+    const ending = peer.More()
+    match $ending.wait() {
+        Ok(found): panic("there was something to read")
+        Err(reason): expect(Reason(reason) == "the connection has ended")
+    }
+}
+
+test "nobody is there" {
+    const place { listener port } = listenHere()
+    var gone = listener
+    expect(gone.Close())
+    const dialing = Dial(target(port))
+    match $dialing.wait() {
+        Ok(found): panic("somebody was there")
+        Err(reason): expect(Reason(reason) == "the connection was refused")
+    }
+}
+
+// Waits for what the server says without being asked.
+task collect($start own Stream, count usize) Result<octets.Octets, Error> {
+    const live = start.Listen() else reason {
+        return .Err(reason)
+    }
+    const Live { Stream Arrivals Listening } = live
+    var current = Stream
+    const hello = spawn write($current, octets.FromText("one\ntwo\n"))
+    const written = $hello.wait()
+    const first = written else reason {
+        return .Err(reason)
+    }
+    current = first
+    while current.Len() < count {
+        const received = Arrivals.receive()
+        const arrival = received else {
+            return .Err(.Closed)
+        }
+        const entering = spawn enterArrival($current, $arrival)
+        const entered = $entering.wait()
+        const next = entered else reason {
+            return .Err(reason)
+        }
+        current = next
+    }
+    discard Listening
+    .Ok(current.Take(count))
+}
+
+test "a stream can listen all the time" {
+    const place { listener port } = listenHere()
+    const serving = spawn echo($listener, true)
+    var safe = target(port)
+    safe.Secure = .Some(trusting("db.example"))
+    const dialing = Dial($safe)
+    const start = must($dialing.wait())
+    const collecting = spawn collect($start, 16)
+    const found = $collecting.wait() else reason {
+        panic(Reason(reason))
+    }
+    expect(found.Equal(octets.FromText("got one\ngot two\n")))
+    $serving.wait()
+}
+
+test "reading goes on in small steps" {
+    const place { listener port } = listenHere()
+    const dialing = Dial(target(port))
+    var stream = must($dialing.wait())
+    var at u64 = 0
+    while at < 300000 {
+        stream.Held.Push(at % 251)
+        at += 1
+    }
+    at = 0
+    while stream.Len() > 0 {
+        expect(stream.At(0) == at % 251)
+        stream.Skip(1)
+        at += 1
+    }
+    expect(at == 300000 && stream.Held.Len() == 0)
+    discard listener
+}

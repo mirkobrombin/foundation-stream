@@ -1,0 +1,446 @@
+package stream
+
+import octets
+import std.net
+import std.time
+import tls
+
+methods Stream {
+    // Counts the unread bytes that are there.
+    fn Len(self) usize {
+        self.Held.Len() - self.From
+    }
+
+    // Returns an unread byte. There must be more than `index` of them.
+    fn At(self, index usize) u64 {
+        self.Held.At(self.From + index)
+    }
+
+    // Returns the first unread bytes and goes over them.
+    fn Take(&self, count usize) octets.Octets {
+        const out = self.Held.Part(self.From, self.From + count)
+        self.Skip(count)
+        out
+    }
+
+    // Goes over unread bytes.
+    fn Skip(&self, count usize) void {
+        if count > self.Len() {
+            panic("more bytes than there are")
+        }
+        self.From += count
+        if self.From == self.Held.Len() {
+            self.Held.Clear()
+            self.From = 0
+            return
+        }
+        // Moving the rest pays only when it is the smaller part.
+        if self.From > 65536 && self.From > self.Len() {
+            const rest = self.Held.Part(self.From, self.Held.Len())
+            self.Held = rest
+            self.From = 0
+        }
+    }
+
+    // Waits for more bytes, at least one.
+    fn More($self) Task<Result<own Stream, Error>> {
+        const mine = self
+        spawn more($mine)
+    }
+
+    // Waits until as many unread bytes are there.
+    fn Need($self, count usize) Task<Result<own Stream, Error>> {
+        const mine = self
+        spawn need($mine, count)
+    }
+
+    // Reads a line that ends with a line feed. It may have as many bytes as
+    // the limit says.
+    fn Line($self, limit usize) Task<Result<Line, Error>> {
+        const mine = self
+        spawn line($mine, limit)
+    }
+
+    // Sends bytes, and waits until the system has taken all.
+    fn Write($self, $data octets.Octets) Task<Result<own Stream, Error>> {
+        const mine = self
+        spawn write($mine, $data)
+    }
+
+    // Starts TLS as the client. There must be no unread bytes, for somebody in
+    // between could have put them there.
+    fn SecureTo($self, $config tls.Config) Task<Result<own Stream, Error>> {
+        const mine = self
+        spawn secureTo($mine, $config)
+    }
+
+    // Starts TLS as the server.
+    fn SecureAs($self, $config tls.Config) Task<Result<own Stream, Error>> {
+        const mine = self
+        spawn secureAs($mine, $config)
+    }
+
+    // Ends the connection in good order.
+    fn Close($self) Task<void> {
+        const mine = self
+        spawn close($mine)
+    }
+
+    // Returns the certificate of the other side in DER. Without TLS, or
+    // without a certificate, there are no bytes.
+    fn PeerCertificate(self) octets.Octets {
+        certificateOf(self.session)
+    }
+
+    // Returns the protocol that both sides chose with TLS, or nothing.
+    fn Protocol(self) String {
+        protocolOf(self.session)
+    }
+
+    // Tells whether TLS protects the stream.
+    fn IsSecure(self) bool {
+        self.session.IsSome()
+    }
+}
+
+// A line, and the stream that it came from.
+struct Line {
+    // Holds the stream for the next step.
+    Stream own Stream
+    // Holds the line without the line feed, and without a carriage return
+    // before it.
+    Data octets.Octets
+}
+
+fn deadlineOf(patience time.Duration) Result<net.Deadline, Error> {
+    const out = net.DeadlineAfter(patience) else {
+        return .Err(.Timeout)
+    }
+    .Ok(out)
+}
+
+task more($from own Stream) Result<own Stream, Error> {
+    const count = from.Held.Len()
+    var current = from
+    while current.Held.Len() == count {
+        const reading = spawn readOnce($current)
+        const done = $reading.wait()
+        const next = done else reason {
+            return .Err(reason)
+        }
+        current = next
+    }
+    .Ok(current)
+}
+
+// Reads what the network has. With TLS that may be nothing to read.
+task readOnce($from own Stream) Result<own Stream, Error> {
+    const Stream { Held From Timeout reader writer session } = from
+    const deadline = deadlineOf(Timeout) else reason {
+        return .Err(reason)
+    }
+    // A stream that listens has given its reader away.
+    const input = reader else {
+        return .Err(.Closed)
+    }
+    const reading = spawn net.ReadSomeBytesUntil($input, 65536, deadline)
+    const done = $reading.wait()
+    const net.ReadSomeBytesOutcome { Reader Value } = done
+    const found = Value else reason {
+        return .Err(errorOf(reason))
+    }
+    const some = found else {
+        return .Err(.Closed)
+    }
+    const next = own Stream {
+        Held = Held
+        From = From
+        Timeout = Timeout
+        reader = .Some(Reader)
+        writer = writer
+        session = session
+    }
+    const entering = spawn enter($next, $octets.FromBytes(some))
+    const enteringDone = $entering.wait()
+    enteringDone
+}
+
+// Takes bytes of the network, and sends what must go back.
+task enter(
+    $from own Stream,
+    $data octets.Octets
+) Result<own Stream, Error> {
+    var current = from
+    const entered { answer fault } = current.enter(data)
+    if answer.Len() > 0 {
+        const writing = spawn writeRaw($current, $answer)
+        const written = $writing.wait()
+        const after = written else reason {
+            return .Err(reason)
+        }
+        current = after
+    }
+    match fault {
+        Some(reason): .Err(reason)
+        None: .Ok(current)
+    }
+}
+
+methods Stream {
+    // Takes bytes of the network.
+    fn enter(&self, data octets.Octets) entered {
+        const session = replace self.session with .None
+        match session {
+            None: {
+                self.Held.Add(data)
+                entered { answer = octets.New() fault = .None }
+            }
+            Some(held): {
+                var active = held
+                const result = active.Receive(data)
+                const plain = active.Input()
+                const answer = active.Output()
+                const isClosed = active.IsClosed() && plain.Len() == 0
+                self.session = .Some(active)
+                self.Held.Add(plain)
+                entered {
+                    answer = answer
+                    fault = faultOf($result, isClosed)
+                }
+            }
+        }
+    }
+
+    // Encrypts bytes if need be.
+    fn leave(&self, $data octets.Octets) Result<octets.Octets, Error> {
+        const session = replace self.session with .None
+        match session {
+            None: .Ok(data)
+            Some(held): {
+                var active = held
+                const result = active.Send(data)
+                const out = active.Output()
+                self.session = .Some(active)
+                match result {
+                    Err(reason): .Err(.Secure(reason = reason))
+                    Ok: .Ok(out)
+                }
+            }
+        }
+    }
+}
+
+// What came of bytes from the network.
+struct entered {
+    // Holds what must go back, also after a fault, which it tells of.
+    answer octets.Octets
+    fault Option<Error>
+}
+
+fn faultOf($result Result<void, String>, isClosed bool) Option<Error> {
+    match result {
+        Err(reason): .Some(.Secure(reason = reason))
+        Ok: {
+            if isClosed return .Some(.Closed)
+            .None
+        }
+    }
+}
+
+// Sends bytes as they are.
+task writeRaw(
+    $from own Stream,
+    $data octets.Octets
+) Result<own Stream, Error> {
+    const Stream { Held From Timeout reader writer session } = from
+    const deadline = deadlineOf(Timeout) else reason {
+        return .Err(reason)
+    }
+    const whole = data.Bytes()
+    const writing = spawn net.WriteAllBytesUntil($writer, $whole, deadline)
+    const written = $writing.wait()
+    const net.WriteOutcome { Writer Value } = written
+    match Value {
+        Err(reason): .Err(errorOf(reason))
+        Ok: .Ok(own Stream {
+            Held = Held
+            From = From
+            Timeout = Timeout
+            reader = reader
+            writer = Writer
+            session = session
+        })
+    }
+}
+
+task write(
+    $from own Stream,
+    $data octets.Octets
+) Result<own Stream, Error> {
+    var current = from
+    const out = current.leave($data) else reason {
+        return .Err(reason)
+    }
+    const writing = spawn writeRaw($current, $out)
+    const written = $writing.wait()
+    written
+}
+
+task need($from own Stream, count usize) Result<own Stream, Error> {
+    var current = from
+    while current.Len() < count {
+        const reading = spawn more($current)
+        const done = $reading.wait()
+        const next = done else reason {
+            return .Err(reason)
+        }
+        current = next
+    }
+    .Ok(current)
+}
+
+task line($from own Stream, limit usize) Result<Line, Error> {
+    var current = from
+    var at usize = 0
+    while true {
+        while at < current.Len() {
+            if current.At(at) == 10 {
+                const data = current.takeLine(at)
+                return .Ok(Line { Stream = current Data = data })
+            }
+            at += 1
+            // A carriage return may stand behind the last byte.
+            if at > limit + 1 return .Err(.TooLarge)
+        }
+        const reading = spawn more($current)
+        const done = $reading.wait()
+        const next = done else reason {
+            return .Err(reason)
+        }
+        current = next
+    }
+    .Err(.Closed)
+}
+
+methods Stream {
+    fn takeLine(&self, size usize) octets.Octets {
+        var out = self.Take(size)
+        self.Skip(1)
+        if size > 0 && out.At(size - 1) == 13 {
+            out.Resize(size - 1, 0)
+        }
+        out
+    }
+}
+
+task secureTo(
+    $from own Stream,
+    $config tls.Config
+) Result<own Stream, Error> {
+    const session = tls.NewClient(config) else reason {
+        return .Err(.Secure(reason = reason))
+    }
+    const shaking = spawn shake($from, $session)
+    const shaken = $shaking.wait()
+    shaken
+}
+
+task secureAs(
+    $from own Stream,
+    $config tls.Config
+) Result<own Stream, Error> {
+    const session = tls.NewServer(config) else reason {
+        return .Err(.Secure(reason = reason))
+    }
+    const shaking = spawn shake($from, $session)
+    const shaken = $shaking.wait()
+    shaken
+}
+
+// Exchanges messages until both sides are ready.
+task shake(
+    $from own Stream,
+    $session own tls.Session
+) Result<own Stream, Error> {
+    if from.Len() > 0 {
+        return .Err(.Secure(reason = "there is data before the handshake"))
+    }
+    var starting = session
+    const first = starting.Output()
+    var current = from
+    current.session = .Some(starting)
+    var out = first
+    var isDone = false
+    while !isDone {
+        if out.Len() > 0 {
+            const writing = spawn writeRaw($current, $out)
+            const written = $writing.wait()
+            const next = written else reason {
+                return .Err(reason)
+            }
+            current = next
+        }
+        out = octets.New()
+        isDone = current.isReady()
+        if !isDone {
+            const reading = spawn readOnce($current)
+            const done = $reading.wait()
+            const next = done else reason {
+                return .Err(reason)
+            }
+            current = next
+        }
+    }
+    .Ok(current)
+}
+
+methods Stream {
+    fn isReady(self) bool {
+        isReady(self.session)
+    }
+
+    // Says goodbye with TLS, and returns the bytes for it.
+    fn goodbye(&self) octets.Octets {
+        const session = replace self.session with .None
+        match session {
+            None: octets.New()
+            Some(held): {
+                var active = held
+                active.Close()
+                active.Output()
+            }
+        }
+    }
+}
+
+task close($from own Stream) void {
+    var current = from
+    const last = current.goodbye()
+    if last.Len() > 0 {
+        const writing = spawn writeRaw($current, $last)
+        const written = $writing.wait()
+        // The connection ends anyway, whether the goodbye arrives or not.
+        discard written
+    }
+}
+
+fn certificateOf(session Option<own tls.Session>) octets.Octets {
+    match session {
+        Some(held): held.PeerCertificate()
+        None: octets.New()
+    }
+}
+
+fn protocolOf(session Option<own tls.Session>) String {
+    match session {
+        Some(held): held.Protocol()
+        None: ""
+    }
+}
+
+fn isReady(session Option<own tls.Session>) bool {
+    match session {
+        Some(held): held.IsReady()
+        None: true
+    }
+}
