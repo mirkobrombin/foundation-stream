@@ -48,6 +48,15 @@ methods Stream {
         spawn more($mine)
     }
 
+    // Waits for more bytes, but only for some time. A stream on which nothing
+    // came is as good as before.
+    fn MoreWithin(
+        $self,
+        patience time.Duration
+    ) Task<Result<Waited, Error>> {
+        spawn moreWithin($self, patience)
+    }
+
     // Waits until as many unread bytes are there.
     fn Need($self, count usize) Task<Result<own Stream, Error>> {
         const mine = self
@@ -103,6 +112,14 @@ methods Stream {
     }
 }
 
+// What came of waiting, and the stream to go on with.
+struct Waited {
+    // Holds the stream for the next step.
+    Stream own Stream
+    // Tells that nothing came in time.
+    IsQuiet bool
+}
+
 // A line, and the stream that it came from.
 struct Line {
     // Holds the stream for the next step.
@@ -133,8 +150,54 @@ task more($from own Stream) Result<own Stream, Error> {
     .Ok(current)
 }
 
+task moreWithin(
+    $from own Stream,
+    patience time.Duration
+) Result<Waited, Error> {
+    const count = from.Held.Len()
+    const end = deadlineOf(patience) else reason {
+        return .Err(reason)
+    }
+    var current = from
+    while current.Held.Len() == count {
+        const reading = spawn readUntil($current, end)
+        const done = $reading.wait()
+        const next = done else reason {
+            return .Err(reason)
+        }
+        if next.IsQuiet return .Ok(next)
+        const Waited { Stream as after IsQuiet } = next
+        current = after
+    }
+    .Ok(Waited { Stream = current IsQuiet = false })
+}
+
 // Reads what the network has. With TLS that may be nothing to read.
 task readOnce($from own Stream) Result<own Stream, Error> {
+    const deadline = deadlineOf(from.Timeout) else reason {
+        return .Err(reason)
+    }
+    const reading = spawn readUntil($from, deadline)
+    const done = $reading.wait()
+    const next = done else reason {
+        return .Err(reason)
+    }
+    if next.IsQuiet return .Err(.Timeout)
+    const Waited { Stream as after IsQuiet } = next
+    .Ok(after)
+}
+
+fn isTimeout(error Error) bool {
+    match error {
+        Timeout: true
+        _: false
+    }
+}
+
+task readUntil(
+    $from own Stream,
+    deadline net.Deadline
+) Result<Waited, Error> {
     const Stream {
         Held
         From
@@ -144,9 +207,6 @@ task readOnce($from own Stream) Result<own Stream, Error> {
         controller
         session
     } = from
-    const deadline = deadlineOf(Timeout) else reason {
-        return .Err(reason)
-    }
     // A stream that listens has given its reader away.
     const input = reader else {
         return .Err(.Closed)
@@ -154,12 +214,6 @@ task readOnce($from own Stream) Result<own Stream, Error> {
     const reading = spawn net.ReadSomeBytesUntil($input, 65536, deadline)
     const done = $reading.wait()
     const net.ReadSomeBytesOutcome { Reader Value } = done
-    const found = Value else reason {
-        return .Err(errorOf(reason))
-    }
-    const some = found else {
-        return .Err(.Closed)
-    }
     const next = own Stream {
         Held = Held
         From = From
@@ -169,9 +223,20 @@ task readOnce($from own Stream) Result<own Stream, Error> {
         controller = controller
         session = session
     }
+    const found = Value else reason {
+        const fault = errorOf(reason)
+        if !isTimeout(fault) return .Err(fault)
+        return .Ok(Waited { Stream = next IsQuiet = true })
+    }
+    const some = found else {
+        return .Err(.Closed)
+    }
     const entering = spawn enter($next, $octets.FromBytes(some))
-    const enteringDone = $entering.wait()
-    enteringDone
+    const entered = $entering.wait()
+    const after = entered else reason {
+        return .Err(reason)
+    }
+    .Ok(Waited { Stream = after IsQuiet = false })
 }
 
 // Takes bytes of the network, and sends what must go back.

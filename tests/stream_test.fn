@@ -392,3 +392,44 @@ test "a task that listens ends at once" {
     const spent = time.MonotonicNow().Nanoseconds() - from
     expect(spent < 4000000000)
 }
+
+fn waited($start own Stream, limit u64) Waited {
+    const waiting = start.MoreWithin(time.Milliseconds(limit))
+    const out = $waiting.wait() else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+fn restAndTalk($start own Stream) void {
+    const Waited { Stream as first IsQuiet } = waited($start, 30)
+    expect(IsQuiet && first.Len() == 0)
+    const Waited { Stream as second IsQuiet as isStill } = waited($first, 30)
+    expect(isStill)
+    const writing = second.Write($octets.FromText("a\n"))
+    const sent = must($writing.wait())
+    const Waited { Stream as third IsQuiet as isLate } = waited($sent, 5000)
+    expect(!isLate && third.Len() > 0)
+    const reading = third.Line(10)
+    const got = $reading.wait() else reason {
+        panic(Reason(reason))
+    }
+    const Line { Stream as rest Data } = got
+    expect(Data.Equal(octets.FromText("got a")))
+    talk($rest)
+}
+
+test "a quiet stream goes on" {
+    const place { listener port } = listenHere()
+    const serving = spawn echo($listener, false)
+    const dialing = Dial(target(port))
+    restAndTalk(must($dialing.wait()))
+    $serving.wait()
+    const place { listener as second port as other } = listenHere()
+    const again = spawn echo($second, true)
+    var safe = target(other)
+    safe.Secure = .Some(trusting("db.example"))
+    const secure = Dial($safe)
+    restAndTalk(must($secure.wait()))
+    $again.wait()
+}
