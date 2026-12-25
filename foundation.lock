@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root stream 0.1.0
+root stream 0.1.1
 target linux
 package octets 0.1.2 sha256:6fbd7d2185dda3d364a6ca64c6ab3f44ce1077075bf66ac3a1ce788deb78768f registry foundation
 package tls 0.1.0 sha256:5dbdf9d5e87083e96e543a604826eb642974df8af881ac3ad29118c5a50aaecb registry foundation

@@ -26,7 +26,7 @@ import octets
 import stream
 
 // Asks a server for one line over TLS.
-task ask(host String, port u64) Result<octets.Octets, stream.Error> {
+task ask($host String, port u64) Result<octets.Octets, stream.Error> {
     const dialing = stream.Dial(stream.SecureTo(host, port))
     const dialed = $dialing.wait()
     const plain = dialed else reason {
