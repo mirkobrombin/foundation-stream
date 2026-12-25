@@ -1,0 +1,31 @@
+package stream
+
+import std.time
+
+// Waits for some time, such as before the next try to connect. Gives false
+// when the task shall end instead.
+fn Rest(patience time.Duration) Task<bool> {
+    const least i64 = 0
+    const asked = patience.Nanoseconds()
+    const limit = asked if asked > least else least
+    spawn rest(limit)
+}
+
+task rest(nanoseconds i64) bool {
+    const limit = u64.From(nanoseconds) else {
+        return true
+    }
+    const Channel { sender receiver } = channel<bool>(0)
+    var isDone = false
+    select {
+        const never = receiver.receive(): {
+            isDone = never
+        }
+        timeout limit: {
+            isDone = true
+        }
+        else error: {}
+    }
+    discard sender
+    isDone
+}

@@ -295,3 +295,26 @@ test "reading goes on in small steps" {
     expect(at == 300000 && stream.Held.Len() == 0)
     discard listener
 }
+
+test "a rest takes its time" {
+    const from = time.MonotonicNow().Nanoseconds()
+    const resting = Rest(time.Milliseconds(30))
+    const isDone = $resting.wait()
+    expect(isDone)
+    const spent = time.MonotonicNow().Nanoseconds() - from
+    expect(spent >= 30000000 && spent < 2000000000)
+    const none = Rest(time.Milliseconds(0))
+    const isOver = $none.wait()
+    expect(isOver)
+}
+
+test "errors are copied" {
+    const wrong = [
+        Error.InvalidAddress, Error.ResolveFailed, Error.Refused,
+        Error.Closed, Error.Cancelled, Error.Timeout, Error.TooLarge,
+        Error.Io, Error.Secure(reason = "no")
+    ]
+    for one in wrong {
+        expect(Reason(CopyError(one)) == Reason(one))
+    }
+}

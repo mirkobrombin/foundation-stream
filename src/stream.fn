@@ -29,6 +29,21 @@ enum Error {
     Secure(reason String)
 }
 
+// Returns the same error once more, for several who want to know.
+fn CopyError(error Error) Error {
+    match error {
+        InvalidAddress: .InvalidAddress
+        ResolveFailed: .ResolveFailed
+        Refused: .Refused
+        Closed: .Closed
+        Cancelled: .Cancelled
+        Timeout: .Timeout
+        TooLarge: .TooLarge
+        Io: .Io
+        Secure(reason): .Secure(reason = text.Copy(reason))
+    }
+}
+
 // Returns an error in words.
 fn Reason(error Error) String {
     match error {

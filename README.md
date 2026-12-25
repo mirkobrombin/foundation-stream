@@ -8,6 +8,7 @@ Connections for network protocols in Foundation programs: TCP, with or without T
 - `Write` sends bytes.
 - `SecureTo` and `SecureAs` start TLS in the middle of a connection, as SMTP and PostgreSQL do. Bytes that came before are
   refused, for anybody could have sent them.
+- `Rest` waits for some time, such as before the next try to connect.
 - `Listen` is for protocols whose servers speak without being asked. A task can wait for the network and for its own work in
   one `select`.
 
