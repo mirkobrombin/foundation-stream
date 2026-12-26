@@ -433,3 +433,49 @@ test "a quiet stream goes on" {
     restAndTalk(must($secure.wait()))
     $again.wait()
 }
+
+// Makes bytes that show when one is missing.
+fn counted(size usize) octets.Octets {
+    var out = octets.New()
+    while out.Len() < size {
+        out.PushBig(u64.From(out.Len()), 8)
+    }
+    out
+}
+
+task pour($listener own net.TcpListener, size usize) void {
+    const accepting = spawn net.Accept($listener)
+    const outcome = $accepting.wait()
+    const net.AcceptOutcome { Listener Value } = outcome
+    const found = Value else {
+        panic("nobody came")
+    }
+    const line = must(Over($found, time.Seconds(5)))
+    const sending = line.Write(counted(size))
+    const sent = $sending.wait()
+    match sent {
+        Ok(rest): {}
+        Err(reason): panic(Reason(reason))
+    }
+}
+
+test "many bytes at once" {
+    const place { listener port } = listenHere()
+    const pouring = spawn pour($listener, 600000)
+    const dialing = Dial(target(port))
+    const start = must($dialing.wait())
+    const first = start.Need(5)
+    var line = must($first.wait())
+    expect(line.Take(8).Big(0, 8) == 0)
+    const second = line.Need(599992)
+    var full = must($second.wait())
+    expect(full.Len() == 599992)
+    expect(full.Take(599992).Equal(counted(600000).Part(8, 600000)))
+    $pouring.wait()
+    // The other side is gone, and so nothing more can come.
+    const third = full.Need(100000)
+    match $third.wait() {
+        Ok(rest): panic("there was more")
+        Err(reason): expect(Reason(reason) == "the connection has ended")
+    }
+}

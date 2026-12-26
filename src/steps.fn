@@ -371,15 +371,82 @@ task write(
 
 task need($from own Stream, count usize) Result<own Stream, Error> {
     var current = from
+    // Counts the bytes to ask for at once. It grows as long as they come fast,
+    // and so a slow connection has time for each few of them.
+    var pace usize = 4096
     while current.Len() < count {
-        const reading = spawn more($current)
+        const missing = count - current.Len()
+        const size = missing if missing < pace else pace
+        const start = time.MonotonicNow()
+        const reading = spawn step($current, size)
         const done = $reading.wait()
         const next = done else reason {
             return .Err(reason)
         }
         current = next
+        if isFast(start) && pace < 1048576 {
+            pace = pace * 2
+        } else {
+            pace = 4096
+        }
     }
     .Ok(current)
+}
+
+fn isFast(start time.MonotonicInstant) bool {
+    const spent = time.MonotonicNow().Since(start) else {
+        return false
+    }
+    spent.Nanoseconds() < 100000000
+}
+
+// Waits for just some bytes when they are many, and for any otherwise. The
+// system gives few at a time to those who take any.
+task step($from own Stream, count usize) Result<own Stream, Error> {
+    if count <= 4096 || from.session.IsSome() {
+        const reading = spawn more($from)
+        const done = $reading.wait()
+        return done
+    }
+    const deadline = deadlineOf(from.Timeout) else reason {
+        return .Err(reason)
+    }
+    const Stream {
+        Held
+        From
+        Timeout
+        reader
+        writer
+        controller
+        session
+    } = from
+    // A stream that listens has given its reader away.
+    const input = reader else {
+        return .Err(.Closed)
+    }
+    const reading = spawn net.ReadExactBytesUntil(
+        $input,
+        u64.From(count),
+        deadline
+    )
+    const done = $reading.wait()
+    const net.ReadBytesOutcome { Reader Value } = done
+    const found = Value else reason {
+        return .Err(errorOf(reason))
+    }
+    var held = Held
+    held.AddBytes(found)
+    .Ok(
+        own Stream {
+        Held = held
+        From = From
+        Timeout = Timeout
+        reader = .Some(Reader)
+        writer = writer
+        controller = controller
+        session = session
+    }
+    )
 }
 
 task line($from own Stream, limit usize) Result<Line, Error> {
