@@ -3,7 +3,8 @@
 Connections for network protocols in Foundation programs: TCP, with or without TLS, and with time limits.
 
 - `Dial` connects to a `Target`. `To` makes one without TLS, and `SecureTo` one with TLS and the usual checks of the
-  certificate. `Over` takes a connection that a server has accepted.
+  certificate. A host that starts with `/` is the path of a socket on this machine. `Over` takes a connection that a
+  server has accepted.
 - `Line`, `Need` and `More` wait for a line, for a number of bytes, or for any. `Take`, `At` and `Skip` read what is there.
 - `MoreWithin` waits only for some time. When nothing came, the stream goes on as before.
 - `Write` sends bytes.

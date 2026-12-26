@@ -74,9 +74,10 @@ fn errorOf(error net.Error) Error {
 // Where to connect to.
 @concurrent.Transferable()
 struct Target {
-    // Holds a name or an address.
+    // Holds a name or an address, or the path of a socket on this machine when
+    // it starts with a stroke, such as `/run/postgresql/.s.PGSQL.5432`.
     Host String
-    // Holds the port.
+    // Holds the port. For a socket it does not matter.
     Port u64
     // Holds how long connecting, and each later step, may take.
     Timeout time.Duration
@@ -127,10 +128,7 @@ fn Dial($target Target) Task<Result<own Stream, Error>> {
 
 task dial($target Target) Result<own Stream, Error> {
     const Target { Host Port Timeout Secure } = target
-    const deadline = net.DeadlineAfter(Timeout) else {
-        return .Err(.InvalidAddress)
-    }
-    const connecting = spawn net.ConnectUntil($Host, Port, deadline)
+    const connecting = spawn connect($Host, Port, Timeout)
     const connected = $connecting.wait()
     const connection = connected else reason {
         return .Err(errorOf(reason))
@@ -146,6 +144,20 @@ task dial($target Target) Result<own Stream, Error> {
             secured
         }
     }
+}
+
+task connect(
+    $host String,
+    port u64,
+    patience time.Duration
+) Result<own net.TcpConnection, net.Error> {
+    if text.StartsWith(host, "/") return net.DialLocal(host)
+    const deadline = net.DeadlineAfter(patience) else {
+        return .Err(.InvalidAddress)
+    }
+    const connecting = spawn net.ConnectUntil($host, port, deadline)
+    const connected = $connecting.wait()
+    connected
 }
 
 // Makes a stream of a connection that is there already, such as one that a

@@ -3,6 +3,7 @@ package stream
 import octets
 import std.fs
 import std.net
+import std.text
 import std.time
 import tls
 
@@ -219,6 +220,54 @@ test "silence and long lines are refused" {
     match $ending.wait() {
         Ok(found): panic("there was something to read")
         Err(reason): expect(Reason(reason) == "the connection has ended")
+    }
+}
+
+task greetLocal($listener own net.LocalListener) void {
+    const accepting = spawn net.AcceptLocal($listener)
+    const accepted = $accepting.wait()
+    const net.LocalAcceptOutcome { Listener Value } = accepted
+    discard Listener
+    const connection = Value else {
+        return
+    }
+    const line = Over($connection, time.Seconds(10)) else {
+        return
+    }
+    const writing = line.Write(octets.FromText("hello\n"))
+    const written = $writing.wait()
+    // The client tells when nothing came.
+    discard written
+}
+
+test "a socket on this machine has a path" {
+    const path = "/proc/self/cwd/stream-test.sock"
+    // It is only there after a test that was stopped.
+    discard fs.RemoveFile(path)
+    const listener = net.ListenLocal($text.Copy(path)) else {
+        panic("cannot listen")
+    }
+    const greeting = spawn greetLocal($listener)
+    const dialing = Dial(To(path, 0))
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        panic(Reason(reason))
+    }
+    const reading = line.Line(64)
+    const read = $reading.wait()
+    const got = read else reason {
+        panic(Reason(reason))
+    }
+    const Line { Stream as rest Data } = got
+    expect(Data.Equal(octets.FromText("hello")))
+    $greeting.wait()
+    // Without it the next lines fail, and tell so.
+    discard fs.RemoveFile(path)
+    const again = Dial(To(path, 0))
+    const missing = $again.wait()
+    match missing {
+        Ok(other): panic("somebody is there")
+        Err(reason): {}
     }
 }
 
