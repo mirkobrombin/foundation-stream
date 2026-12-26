@@ -12,7 +12,7 @@ Connections for network protocols in Foundation programs: TCP, with or without T
   refused, for anybody could have sent them.
 - `Rest` waits for some time, such as before the next try to connect.
 - `Listen` is for protocols whose servers speak without being asked. A task can wait for the network and for its own work in
-  one `select`.
+  one `select`. `ListenWith` also says how much may wait until the task takes it.
 
 Each step takes the stream and gives it back when it worked. After an error the connection is closed, so nobody can go on
 with half a message.

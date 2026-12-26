@@ -42,12 +42,20 @@ struct Listening {
 methods Stream {
     // Starts to listen all the time.
     fn Listen($self) Result<Live, Error> {
+        const mine = self
+        mine.ListenWith(16)
+    }
+
+    // Starts to listen, and holds so many arrivals until somebody takes them.
+    // When there are more, the other side has to wait. A protocol that itself
+    // bounds what may come takes many, so that both sides can always write.
+    fn ListenWith($self, room u64) Result<Live, Error> {
         var mine = self
         const reader = replace mine.reader with .None
         const held = reader else {
             return .Err(.Closed)
         }
-        const Channel { sender receiver } = channel<Arrival>(16)
+        const Channel { sender receiver } = channel<Arrival>(room)
         const before = replace mine.controller with .None
         const controller = before else {
             return .Err(.Closed)

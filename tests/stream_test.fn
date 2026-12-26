@@ -528,3 +528,65 @@ test "many bytes at once" {
         Err(reason): expect(Reason(reason) == "the connection has ended")
     }
 }
+
+// Writes much before it reads anything, and counts what has come.
+task flood($line own Stream) usize {
+    const started = line.ListenWith(100000)
+    const live = started else reason {
+        panic(Reason(reason))
+    }
+    const Live { Stream Arrivals Listening } = live
+    var data = octets.New()
+    data.Resize(8000000, 7)
+    const writing = Stream.Write($data)
+    const written = $writing.wait()
+    const sent = written else reason {
+        panic(Reason(reason))
+    }
+    var current = sent
+    var count usize = 0
+    while count < 8000000 {
+        const received = Arrivals.receive()
+        const arrival = received else {
+            break
+        }
+        const entering = current.Enter($arrival)
+        const entered = $entering.wait()
+        const next = entered else {
+            break
+        }
+        current = next
+        const here = current.Len()
+        count += here
+        current.Skip(here)
+    }
+    discard Listening
+    count
+}
+
+task floodBack($listener own net.TcpListener) usize {
+    const accepting = spawn accepted($listener)
+    const accept = $accepting.wait()
+    const line = accept else reason {
+        panic(Reason(reason))
+    }
+    const flooding = spawn flood($line)
+    const count = $flooding.wait()
+    count
+}
+
+test "both sides may write much at once" {
+    const listener = net.Listen("127.0.0.1", 0) else {
+        panic("cannot listen")
+    }
+    const port = listener.Port
+    const other = spawn floodBack($listener)
+    const dialing = Dial(To("127.0.0.1", port))
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        panic(Reason(reason))
+    }
+    const mine = spawn flood($line)
+    expect($mine.wait() == 8000000)
+    expect($other.wait() == 8000000)
+}

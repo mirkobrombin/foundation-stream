@@ -1,6 +1,6 @@
 format foundation.package/v1
 name stream
-version 0.1.6
+version 0.1.7
 language 2
 fcs strict
 source src
